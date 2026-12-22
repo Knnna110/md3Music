@@ -8,7 +8,8 @@ import 'package:flutter/foundation.dart' show compute;
 /// 本地歌词加载器：内嵌歌词优先，其次读取同目录同名歌词文件。
 ///
 /// 本地音乐歌词来源（参考 Lyrico 歌词文件约定）：
-/// 1. 音频内嵌歌词（ID3 USLT / SYLT、Vorbis LYRICS、MP4 ©lyr）—— 最高优先；
+/// 1. 音频内嵌歌词（ID3 USLT / SYLT、Vorbis LYRICS / UNSYNCEDLYRICS /
+///    SYNCEDLYRICS、MP4 ©lyr）—— 最高优先；
 /// 2. 音频同目录同名歌词文件（.lrc / .ttml / .txt，按此顺序查找）。
 class LocalLyricLoader {
   LocalLyricLoader._();
@@ -122,12 +123,14 @@ class LocalLyricLoader {
     }
   }
 
-  /// 读取音频内嵌歌词（ID3 USLT / SYLT / Vorbis LYRICS / MP4 ©lyr）。
+  /// 读取音频内嵌歌词（ID3 USLT / SYLT / Vorbis LYRICS 系列标签 / MP4 ©lyr）。
   ///
   /// FLAC 特殊处理：audio_metadata_reader 1.4.1 的 FlacParser 用
   /// `comment.split("=")[1]` 解析 Vorbis comment，含 `=` 的歌词值
   /// （如 TTML XML 声明的 `version="1.0"`）会被截断到第一个 `=`，
-  /// 因此 FLAC 内嵌歌词改为手动解析 LYRICS 标签（取第一个 `=` 后完整值）。
+  /// 因此 FLAC 内嵌歌词改为手动解析 Vorbis comment（取第一个 `=` 后完整值）。
+  /// 不同工具写入的歌词标签名不统一：除 `LYRICS` 外，还有 `UNSYNCEDLYRICS`、
+  /// `SYNCEDLYRICS`（及空格/下划线变体），统一归一化后识别。
   static String? _readEmbeddedLyrics(String filePath) {
     final isMp3 = filePath.toLowerCase().endsWith('.mp3');
     if (filePath.toLowerCase().endsWith('.flac')) {
@@ -431,7 +434,10 @@ class LocalLyricLoader {
     return result.isEmpty ? null : result;
   }
 
-  /// 手动解析 FLAC 的 Vorbis comment，读取 LYRICS 标签完整值。
+  /// 手动解析 FLAC 的 Vorbis comment，读取歌词标签完整值。
+  ///
+  /// 识别 `LYRICS` / `UNSYNCEDLYRICS` / `SYNCEDLYRICS` 及其空格、下划线变体；
+  /// 多个标签同时存在时按「同步歌词 > LYRICS > 非同步歌词」取优先级最高者。
   ///
   /// FLAC metadata block：1 字节头（last 标志 + block type）+ 3 字节大端长度；
   /// block type 4 = VORBIS_COMMENT，内部为小端长度 + UTF-8 字符串的序列。
@@ -471,6 +477,8 @@ class LocalLyricLoader {
           if (p + 4 > bytes.length) return null;
           final count = data.getUint32(p, Endian.little);
           p += 4;
+          String? bestLyrics;
+          var bestPriority = 0;
           for (var i = 0; i < count; i++) {
             if (p + 4 > bytes.length) return null;
             final clen = data.getUint32(p, Endian.little);
@@ -480,10 +488,21 @@ class LocalLyricLoader {
             p += clen;
             // 取第一个 `=` 之后的所有内容作为值（与 OGG 解析器一致）
             final eq = comment.indexOf('=');
-            if (eq > 0 && comment.substring(0, eq).toUpperCase() == 'LYRICS') {
-              return comment.substring(eq + 1);
+            if (eq <= 0) continue;
+            final key = comment
+                .substring(0, eq)
+                .toUpperCase()
+                .replaceAll(RegExp(r'[\s_\-]'), '');
+            final priority = _flacLyricTagPriority(key);
+            if (priority == 0) continue;
+            final value = comment.substring(eq + 1);
+            if (value.trim().isEmpty) continue;
+            if (priority > bestPriority) {
+              bestPriority = priority;
+              bestLyrics = value;
             }
           }
+          if (bestLyrics != null) return bestLyrics;
           return null;
         }
 
@@ -594,6 +613,23 @@ class LocalLyricLoader {
       rf?.closeSync();
     }
     return null;
+  }
+
+  /// FLAC 歌词标签优先级：同步歌词 > LYRICS > 非同步歌词。
+  static int _flacLyricTagPriority(String normalizedKey) {
+    switch (normalizedKey) {
+      case 'SYNCEDLYRICS':
+      case 'SYNCEDLYRIC':
+        return 3;
+      case 'LYRICS':
+      case 'LYRIC':
+        return 2;
+      case 'UNSYNCEDLYRICS':
+      case 'UNSYNCEDLYRIC':
+        return 1;
+      default:
+        return 0;
+    }
   }
 
   /// 查找音频同目录下的同名歌词文件（.lrc / .ttml / .txt 优先级）。

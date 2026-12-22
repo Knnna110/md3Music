@@ -180,6 +180,41 @@ void main() {
 
     expect(LocalLyricLoader.loadForAudio(file.path), lyrics);
   });
+
+  test('L12. FLAC 内嵌 UNSYNCEDLYRICS 标签可读取', () {
+    const lyrics = '[00:01.00]行级歌词\n[00:03.00]第二行';
+    final f = File('${tempDir.path}${Platform.pathSeparator}song.flac');
+    f.writeAsBytesSync(
+      _buildFlacWithLyrics(lyrics, tag: 'UNSYNCEDLYRICS'),
+    );
+
+    expect(LocalLyricLoader.loadForAudio(f.path), lyrics);
+  });
+
+  test('L13. FLAC 同时存在 SYNCEDLYRICS 与 UNSYNCEDLYRICS 时优先同步歌词', () {
+    const synced = '[00:01.00]<00:01.00>逐<00:01.50>字<00:02.00>';
+    const unsynced = '[00:01.00]行级歌词';
+    final f = File('${tempDir.path}${Platform.pathSeparator}song.flac');
+    f.writeAsBytesSync(
+      _buildFlacWithLyrics(
+        unsynced,
+        tag: 'UNSYNCEDLYRICS',
+        extraComments: {'SYNCEDLYRICS': synced},
+      ),
+    );
+
+    expect(LocalLyricLoader.loadForAudio(f.path), synced);
+  });
+
+  test('L14. FLAC 标签名大小写与空格变体均可识别', () {
+    const lyrics = '[00:01.00]变体标签';
+    final f = File('${tempDir.path}${Platform.pathSeparator}song.flac');
+    f.writeAsBytesSync(
+      _buildFlacWithLyrics(lyrics, tag: 'Unsynced Lyrics'),
+    );
+
+    expect(LocalLyricLoader.loadForAudio(f.path), lyrics);
+  });
 }
 
 /// 构造含 `moov/udta/meta/ilst/©lyr` 的最小 MP4 二进制。
@@ -231,21 +266,32 @@ List<int> _mp4Box(String type, List<int> payload) => [
 List<int> _u32be(int v) =>
     [(v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF];
 
-/// 构造含 LYRICS 标签的最小 FLAC 二进制（fLaC + STREAMINFO + VORBIS_COMMENT）。
-List<int> _buildFlacWithLyrics(String lyrics) {
+/// 构造含歌词标签的最小 FLAC 二进制（fLaC + STREAMINFO + VORBIS_COMMENT）。
+List<int> _buildFlacWithLyrics(
+  String lyrics, {
+  String tag = 'LYRICS',
+  Map<String, String> extraComments = const {},
+}) {
   final out = <int>[];
   out.addAll('fLaC'.codeUnits);
   // STREAMINFO：type=0，非末块，len=34
   _appendFlacBlock(out, 0, false, List<int>.filled(34, 0));
   // VORBIS_COMMENT：type=4，末块
   final vendor = utf8.encode('test');
-  final comment = utf8.encode('LYRICS=$lyrics');
+  final comments = <String>['$tag=$lyrics'];
+  for (final entry in extraComments.entries) {
+    comments.add('${entry.key}=${entry.value}');
+  }
   final vorbis = <int>[]
     ..addAll(_u32le(vendor.length))
     ..addAll(vendor)
-    ..addAll(_u32le(1)) // comment 数
-    ..addAll(_u32le(comment.length))
-    ..addAll(comment);
+    ..addAll(_u32le(comments.length));
+  for (final comment in comments) {
+    final bytes = utf8.encode(comment);
+    vorbis
+      ..addAll(_u32le(bytes.length))
+      ..addAll(bytes);
+  }
   _appendFlacBlock(out, 4, true, vorbis);
   return out;
 }

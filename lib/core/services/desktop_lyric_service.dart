@@ -98,6 +98,71 @@ class _ParsedLyricCacheKey {
   int get hashCode => Object.hash(text, translationText, romaText);
 }
 
+/// 为只有行级时间戳的歌词行生成假逐字时间戳（SuperLyric 用）。
+///
+/// 本地内嵌歌词与普通 LRC 只有整行起止时间，SuperLyric 接收端因此只能整行
+/// 渐变。这里按「CJK 逐字、拉丁文按词」切分文本，再按字数权重把行时长摊到
+/// 每个词上；返回的文本拼接与 [text] 完全一致，时间严格落在 [start, end] 内。
+List<LyricWord> synthesizeSuperLyricWords(String text, int start, int end) {
+  if (text.trim().isEmpty) return const [];
+  final span = end - start;
+  if (span <= 0) return const [];
+  final tokens = <String>[];
+  final buffer = StringBuffer();
+  void flush() {
+    if (buffer.length == 0) return;
+    final token = buffer.toString();
+    buffer.clear();
+    if (token.trim().isEmpty && tokens.isNotEmpty) {
+      tokens[tokens.length - 1] += token;
+    } else {
+      tokens.add(token);
+    }
+  }
+
+  for (final rune in text.runes) {
+    final ch = String.fromCharCode(rune);
+    if (_isCjkRune(rune)) {
+      flush();
+      tokens.add(ch);
+    } else {
+      buffer.write(ch);
+      if (ch.trim().isEmpty) flush();
+    }
+  }
+  flush();
+  if (tokens.isEmpty) return const [];
+
+  final weights = [
+    for (final token in tokens)
+      token.runes.length < 1 ? 1 : token.runes.length,
+  ];
+  final totalWeight = weights.fold<int>(0, (sum, weight) => sum + weight);
+  final words = <LyricWord>[];
+  var acc = 0;
+  for (var i = 0; i < tokens.length; i++) {
+    final wordStart = start + (span * acc) ~/ totalWeight;
+    acc += weights[i];
+    final wordEnd = start + (span * acc) ~/ totalWeight;
+    words.add(
+      LyricWord(
+        startTime: wordStart,
+        duration: wordEnd - wordStart,
+        text: tokens[i],
+      ),
+    );
+  }
+  return words;
+}
+
+bool _isCjkRune(int rune) =>
+    (rune >= 0x3400 && rune <= 0x4DBF) ||
+    (rune >= 0x4E00 && rune <= 0x9FFF) ||
+    (rune >= 0xF900 && rune <= 0xFAFF) ||
+    (rune >= 0x3040 && rune <= 0x30FF) ||
+    (rune >= 0xAC00 && rune <= 0xD7AF) ||
+    (rune >= 0x20000 && rune <= 0x2FA1F);
+
 /// 清空解析缓存（单测隔离用）。
 @visibleForTesting
 void clearParsedLyricCache() {
@@ -2681,6 +2746,17 @@ class DesktopLyricService with WidgetsBindingObserver {
               (w.duration < 0 ? 0 : w.duration),
         },
     ];
+    // LRC / 内嵌歌词只有行级时间：SuperLyric 4.0 的逐字字段为空时接收端只能
+    // 整行渐变，这里按文本权重摊出行内假逐字，补齐逐字播放体验。
+    if (words.isEmpty) {
+      for (final w in synthesizeSuperLyricWords(line.text, start, end)) {
+        words.add({
+          'text': w.text,
+          'start': w.startTime,
+          'end': w.startTime + w.duration,
+        });
+      }
+    }
     // 逐字契约要求按 start 升序：KRC 帧本身有序，但跨行合并后可能带出乱序帧
     if (words.length > 1) {
       words.sort(
