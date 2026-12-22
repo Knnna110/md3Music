@@ -2375,7 +2375,10 @@ class DesktopLyricService with WidgetsBindingObserver {
           if (filePath.startsWith('file://')) {
             filePath = Uri.parse(filePath).toFilePath();
           }
-          final embedded = await LocalLyricLoader.loadForAudioAsync(filePath);
+          final embedded = await LocalLyricLoader.loadForSongAsync(
+            localPath: filePath,
+            cachedLyrics: song.localLyrics,
+          );
           if (embedded != null && embedded.isNotEmpty) {
             if (!_isCurrentLyricRequest(token, requestedSongId)) return;
             final lines = await parseLyricOffMainThread(embedded);
