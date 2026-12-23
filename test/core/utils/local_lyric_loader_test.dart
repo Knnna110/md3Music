@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:md3music/core/utils/local_lyric_loader.dart';
 import 'package:md3music/widgets/apple_lyrics/parsers/lyric_parser_chain.dart';
@@ -10,6 +11,7 @@ import 'package:md3music/widgets/apple_lyrics/parsers/lyric_parser_chain.dart';
 /// 覆盖：同目录 .lrc / .ttml 文件查找与读取、内嵌优先（无内嵌时回退文件）、
 /// 无歌词文件返回 null。用临时目录模拟本地歌曲。
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory tempDir;
 
   setUp(() {
@@ -141,6 +143,31 @@ void main() {
     );
 
     expect(lyrics, '[00:03.00]cached');
+  });
+
+  test('L15. SAF content URI 解析为本地文件后读取内嵌歌词', () async {
+    const lyrics = '[00:01.00]SAF 内嵌歌词';
+    final f = File('${tempDir.path}${Platform.pathSeparator}saf.flac');
+    f.writeAsBytesSync(
+      _buildFlacWithLyrics(lyrics, tag: 'UNSYNCEDLYRICS'),
+    );
+    const channel = MethodChannel('com.md3music.md3music/media_store');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'resolveLocalPath') return f.path;
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final result = await LocalLyricLoader.loadForSongAsync(
+      localPath: 'content://media/external/audio/media/42',
+      cachedLyrics: null,
+    );
+
+    expect(result, lyrics);
   });
 
   test('快速切换歌曲时串行排队读取下一首歌词', () async {

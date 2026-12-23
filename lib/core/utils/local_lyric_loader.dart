@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter/foundation.dart' show compute;
 
+import '../services/media_store_service.dart';
+
 /// 本地歌词加载器：内嵌歌词优先，其次读取同目录同名歌词文件。
 ///
 /// 本地音乐歌词来源（参考 Lyrico 歌词文件约定）：
@@ -36,9 +38,10 @@ class LocalLyricLoader {
   /// 它已经过期，但旧实现命中即直接返回，用户表现为「改完标签还是不显示歌词」。
   ///
   /// 因此这里不再无条件信任快照：
-  /// - 普通文件路径：**总是**重新读文件（文件名/内嵌标签都可能被改过）。
-  ///   重读失败或无结果时才回退到快照，避免因临时 IO 问题把已有歌词弄丢。
-  /// - `content://` 等读不了内嵌标签的来源：沿用快照（只能靠重扫刷新）。
+  /// - 普通文件路径 / 可解析的 `content://`：**总是**重新读文件（文件名/内嵌标签
+  ///   都可能被改过）。重读失败或无结果时才回退到快照，避免因临时 IO 问题把已有
+  ///   歌词弄丢。SAF `content://` 会先由原生侧解析为本地缓存文件再读取。
+  /// - 解析不了的非文件 URI：沿用快照（只能靠重扫刷新）。
   ///
   /// 重读成本由 [loadForAudioAsync] 的 isolate + 头部限额兜住，不会拖垮 UI。
   static Future<String?> loadForSongAsync({
@@ -47,11 +50,12 @@ class LocalLyricLoader {
   }) async {
     final hasCache = cachedLyrics != null && cachedLyrics.isNotEmpty;
 
-    // 无路径或路径不可直接解析（SAF content://）：只能依赖扫描快照。
     if (localPath == null || localPath.isEmpty) {
       return hasCache ? cachedLyrics : null;
     }
-    if (localPath.contains('://') && !localPath.startsWith('file://')) {
+    if (localPath.contains('://') &&
+        !localPath.startsWith('file://') &&
+        !localPath.startsWith('content://')) {
       return hasCache ? cachedLyrics : null;
     }
 
@@ -80,11 +84,25 @@ class LocalLyricLoader {
   /// 异步版本：把内嵌歌词的元数据读取与侧车歌词文件读取整体移入后台 isolate
   /// 执行，并带超时兜底。任何耗时/异常/超时都不会阻塞主隔离区（避免在切歌/播放
   /// 瞬间拖垮 UI 甚至被判定为无响应而崩溃）；返回 null 时由调用方回退到酷狗接口。
+  ///
+  /// SAF 歌曲的 `localPath` 是 `content://...`，`dart:io` 无法直接读取；
+  /// 先通过原生侧解析成可读的缓存文件路径（与播放链路同一解析），再读内嵌歌词。
   static Future<String?> loadForAudioAsync(String filePath) async {
-    final path = filePath.startsWith('file://')
+    var path = filePath.startsWith('file://')
         ? Uri.parse(filePath).toFilePath()
         : filePath;
     if (path.isEmpty) return null;
+    if (path.startsWith('content://')) {
+      try {
+        final resolved = await MediaStoreService.resolveLocalPath(path);
+        if (resolved == null || resolved.isEmpty) return null;
+        path = resolved;
+      } catch (_) {
+        return null;
+      }
+    } else if (path.contains('://')) {
+      return null;
+    }
 
     final active = _activeAsyncRead;
     if (active != null) {
